@@ -15,10 +15,14 @@
   (put b 8 (bor 0x80 (band 0x3f (b 8))))
   b)
 
+(def- hex (seq [i :range [0 256]] (string/format "%02x" i)))
+
 (defn uuid [b]
   (assert (= 16 (length b)) "invalid UUID size")
-  (string/format "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x"
-                 ;(string/bytes b)))
+  (string (hex (b 0)) (hex (b 1)) (hex (b 2)) (hex (b 3)) "-"
+          (hex (b 4)) (hex (b 5)) "-" (hex (b 6)) (hex (b 7)) "-"
+          (hex (b 8)) (hex (b 9)) "-" (hex (b 10)) (hex (b 11))
+          (hex (b 12)) (hex (b 13)) (hex (b 14)) (hex (b 15))))
 
 # Canonical keys keep indexed lookups independent of dictionary insertion order.
 (defn- jdn [x]

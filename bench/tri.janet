@@ -121,7 +121,9 @@
       (array/push ops {:tx/payee (string "Магазин " (mod i 1501))
                        :tx/month (mod i 120) :tx/minor (+ 100 (mod (* 43 i) 50000))
                        :tx/currency :KGS :tx/category (mod i 23)}))
+    (def start (ms))
     (d/transact c ops)
+    (print "add-70000-facts-ms=" (fmt (- (ms) start)))
     (array/clear ops))
   (print "mixed-MiB=" (size path))
   (with [c (d/open path)]
@@ -147,6 +149,27 @@
     (print "add-document-ms=" (fmt (- (ms) start)))
     (array/clear ops)))
 
+(defn- reverse-joins []
+  (with [c (d/open ":memory:")]
+    (def prefix (string/repeat "x" 150))
+    (defn value [i] (string prefix i))
+    (def ops (seq [i :range [0 12000]] {:body (value i)}))
+    (def sizes [1 32 33 995 1001 2500 12000])
+    (loop [n :in sizes i :range [0 n]]
+      (array/push ops {(keyword "keys" n) (value i)}))
+    (d/transact c ops)
+    (array/clear ops)
+    (defn measure [view n]
+      (def query [:find '?e '?v :where ['?k (keyword "keys" n) '?v] ['?e :body '?v]])
+      (fmt (median 5 |(assert (= n (length (d/run view query {})))))))
+    (each with-index [true false]
+      (unless with-index (d/transact c [[:db/schema :body {:index false}]]))
+      (def snapshot (d/db c))
+      (d/transact c [{:other with-index}])
+      (each n sizes
+        (print "reverse indexed=" with-index " keys=" n " ms=" (measure c n)
+               " historical-ms=" (measure snapshot n))))))
+
 (defn- history [path p]
   (def initial (os/stat path :size))
   (with [c (d/open path)]
@@ -168,17 +191,20 @@
     (def point (if scan "SELECT e,a,v FROM facts WHERE a IN (?) AND e IN (?) AND "
                         "SELECT e,v FROM facts WHERE a=? AND e=? AND "))
     (defn plan [stmt params]
-      (print stmt " " ((first (sql/eval c (string "EXPLAIN QUERY PLAN " stmt) params)) :detail)))
+      (print stmt " " (string/join
+        (map |($ :detail) (sql/eval c (string "EXPLAIN QUERY PLAN " stmt) params)) " / ")))
     (def current (string point (if scan "slot=0" "revoked IS NULL")))
     (plan current args)
     (unless scan
       (def pinned (string/replace "facts" "facts INDEXED BY current_eav" current))
       (plan pinned args)
       (print "raw-us=" (us |(sql/eval c current args)) " pinned-us=" (us |(sql/eval c pinned args))))
+    (def historical (get-in (require "../tri/store") ['historical-one :value]))
     (each tx [51 9992]
       (print "tx=" tx)
-      (plan (string point (if scan "slot<=?3 AND (revoked>?3 OR (slot=0 AND added<=?3))"
-                              "added<=?3 AND (revoked IS NULL OR revoked>?3)"))
+      (plan (or historical
+                (string point (if scan "slot<=?3 AND (revoked>?3 OR (slot=0 AND added<=?3))"
+                                  "added<=?3 AND (revoked IS NULL OR revoked>?3)")))
             [;args tx])))
   (print "history-growth-KiB=" (/ (- (os/stat path :size) initial) 1024)))
 
@@ -259,4 +285,5 @@
       (file/flush stdout))
     (each n [100 1000]
       (personal (string dir "/" n) n)
-      (file/flush stdout))))
+      (file/flush stdout))
+    (when scan (reverse-joins))))

@@ -78,18 +78,19 @@
     (unless (schemas a)
       (put schemas a (or (first (store/lookup view a :db/schema)) {})))
     (schemas a))
-  (defn touch [e a]
+  (defn touch [e a &opt prior]
     (def key [e a])
     (unless (changes key)
-      (def old @{})
-      (when (pos? (view :tx)) (each x (store/lookup view e a) (put old x true)))
+      (def old (cond prior (get (prior) a @{})
+                     (zero? (view :tx)) @{}
+                     (frequencies (store/lookup view e a))))
       (put changes key [old (table/clone old)]))
     ((changes key) 1))
-  (defn change [op id a value]
+  (defn change [op id a value &opt prior]
     (def e (entity id))
     (def rule (spec (attribute a)))
     (def many (rule :many))
-    (def xs (touch e a))
+    (def xs (touch e a prior))
     (defn resolve [v]
       (assert (and (not (nil? v)) (not (and (number? v) (nan? v)))) "invalid fact value")
       (if (and (= :ref (rule :type)) (symbol? v)) (entity v) v))
@@ -107,11 +108,15 @@
     (cond
       (dictionary? item)
       (let [id (if (has-key? item :db/id) (item :db/id) (new-id))]
+        # An empty :many collection must not resolve a temporary ID.
+        (def prior (when (and (pos? (view :tx)) (> (length item) 2))
+                     (delay (store/lookup-many view (entity id)
+                              (seq [a :keys item :when (and (keyword? a) (not= a :db/id))] a)))))
         (eachp [a v] item
           (unless (= a :db/id)
             (if (and ((spec (attribute a)) :many) (indexed? v))
-              (each x v (change :db/add id a x))
-              (change :db/add id a v)))))
+              (each x v (change :db/add id a x prior))
+              (change :db/add id a v prior)))))
       arity
       (do
         (assert (= (length item) arity) "invalid purge operation")

@@ -28,7 +28,9 @@
   # Attribute names must be valid schema keys even when the plan skips schema lookup.
   (codec/encode a)
   (def first-row (first rows))
-  (def bound? (or (has-key? first-row e) (has-key? first-row v)))
+  (def entity-bound? (has-key? first-row e))
+  (def value-bound? (has-key? first-row v))
+  (def bound? (or entity-bound? value-bound?))
   (when (and bound? (> (length rows) 1))
     # Check keys in lookup order before batching, including values filtered by join.
     (def checked @{})
@@ -37,13 +39,16 @@
       (codec/encode key)
       (put checked key true)))
   (def value (resolve first-row v))
-  (def shared? (and (not (nil? value)) (or (not (variable? v)) (all |(= ($ v) value) rows))))
+  (def shared? (and entity-bound? (not (nil? value))
+                    (or (not (variable? v)) (all |(= ($ v) value) rows))))
   (def candidates
     (cond
       (and bound? (= 1 (length rows)))
       (store/facts view a (resolve first-row e) value)
-      (and (has-key? first-row e) (or (nil? value) shared? (> (length rows) 32)))
+      (and entity-bound? (or (nil? value) shared? (> (length rows) 32)))
       (store/candidates view a (distinct (map |($ e) rows)) (when shared? value))
+      (and value-bound? (variable? e) (not entity-bound?) (not (and rule-scans (rule-scans a))))
+      (store/reverse-facts view a (distinct (map |($ v) rows)))
       (and bound? (<= (length rows) 32))
       (mapcat (fn [[id x]] (store/facts view a id x))
               (distinct (map |[(resolve $ e) (resolve $ v)] rows)))
@@ -53,7 +58,7 @@
         (unless (rule-scans a) (put rule-scans a (store/facts view a nil nil)))
         (rule-scans a))
       (store/facts view a (unless (variable? e) e) (unless (variable? v) v))))
-  (if (and (has-key? first-row e) (has-key? first-row v))
+  (if (and entity-bound? value-bound?)
     (let [matches (frequencies candidates)]
       (filter |(matches [($ e) ($ v)]) rows))
     (join rows [e v] candidates)))

@@ -397,7 +397,69 @@
     (d/transact c [[:db.history/purge first-id :tag]])
     (rejects |(d/scan old [] [:n]))))
 
+(defn- reverse-batches []
+  (with [c (d/open ":memory:")]
+    (def special [false 0 :key [1 2] {:a [false 0]} "A\0B" (codec/uuid (codec/uuid-bytes 0))])
+    (defn key [i] (get special i (string i)))
+    (def ops @[[:db/schema :field {:many true}]])
+    (for i 0 1300 (array/push ops {:db/id (symbol "value" i) :field [(key i)]}))
+    (for i 0 1001 (array/push ops {:input (key i) :i i}))
+    (array/push ops {:input false :i 1001} {:input :missing :i 1002} {:db/id 'extra :field [false]})
+    (def ids ((d/transact c ops) :tempids))
+    (defn check [db extra?]
+      (defn matches [limit]
+        (defn below [i] (< i limit))
+        (d/q db '[:find ?i ?e :where [?k :i ?i] [(below ?i)] [?k :input ?v] [?e :field ?v]]))
+      (each n [0 1 2 32 33 994 995 996 1001 1003]
+        (def expected (seq [i :range [0 (min n 1002)]]
+                        [i (ids (symbol "value" (mod i 1001)))]))
+        (when (and extra? (pos? n)) (array/push expected [0 (ids 'extra)]))
+        (when (and extra? (> n 1001)) (array/push expected [1001 (ids 'extra)]))
+        (assert (deep= (sorted expected) (sorted (matches n)))))
+      (defn bad [i v] (if (= i 1000) @[] v))
+      (rejects |(d/q db '[:find ?e :where [?k :i ?i] [?k :input ?v] [(bad ?i ?v) ?x]
+                           [?e :field ?x]]) "expected an immutable Janet value"))
+    (def initial (d/db c))
+    (check c true)
+    (d/transact c [[:db/schema :field {:many true :index false}]
+                   [:db/retract (ids 'extra) :field false]])
+    (def unindexed (d/db c))
+    (check c false)
+    (check initial true)
+    (d/transact c [[:db/schema :field {:many true}] [:db/add (ids 'extra) :field false]])
+    (check initial true)
+    (check unindexed false)))
+
+(defn- map-edits []
+  (with [c (d/open ":memory:")]
+    (def id (((d/transact c '[[:db/schema :tag {:many true}]
+                              [:db/schema :label {:many true}]
+                              {:db/id p :tag [false 1] :n 0 :text "a"}]) :tempids) 'p))
+    (assert (false? ((d/transact c [{:db/id "unused" :tag [] :label []}]) :changed?)))
+    (def many (d/db c))
+    (def row {:db/id id :tag [false] :n 1 :text "b"})
+    (d/transact c [[:db/retract id :tag 1] row [:db/schema :tag {}]])
+    (def one (d/db c))
+    (d/transact c [{:db/id id :n 2 :tag true :text "c"}])
+    (assert (= false (d/value one id :tag)))
+    (assert (= "b" (d/value one id :text)))
+    (assert (= 2 (length (d/values many id :tag))))
+    (rejects |(d/value many id :tag) "expected at most one value")
+    (def ops [[:db/add id :n 3] {:db/id id :n 2 :tag true :text "c"}])
+    (assert (false? ((d/transact c ops) :changed?)))
+    (d/transact c [[:db/retract id :text "c"]])
+    (def gap (d/db c))
+    (d/transact c [[:db/add id :text "d"]])
+    (assert (nil? (d/value gap id :text)))
+    (assert (true? (d/value gap id :tag)))
+    (def wide (tabseq [i :range [0 1100]] (keyword "k" i) i))
+    (put wide :db/id id)
+    (d/transact c [wide])
+    (assert (false? ((d/transact c [wide]) :changed?)))))
+
 (defn- indexing [path]
+  (assert (= "00010a0f-107f-7a7b-80af-b0c0d0e0feff"
+             (codec/uuid "\x00\x01\x0a\x0f\x10\x7f\x7a\x7b\x80\xaf\xb0\xc0\xd0\xe0\xfe\xff")))
   (def prefix (string/repeat "A" 512))
   (def uuid "018f7a30-0000-7000-8000-000000000000")
   (def xs ["" "Привет" "\"quoted\"" "a\0b" "\xff\xfe" "0123456789abcde" "0123456789abcdef"
@@ -483,6 +545,8 @@
     (persistence file)
     (concurrent file))
   (batches)
+  (reverse-batches)
+  (map-edits)
   (rollback-batch)
   (transactions)
   (queries)

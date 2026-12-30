@@ -71,20 +71,19 @@ PRAGMA application_id=0x4a444202;`)
 
 (defn- params [xs] (string (string/repeat "?," (dec (length xs))) "?"))
 
-(defn- rows [view attrs ids v]
+(defn- rows [view attrs ids vs &opt by-value?]
   (def args (map string attrs))
-  (var stmt (string "SELECT e,a,v FROM facts WHERE a IN (" (params attrs) ")"))
+  # SQLite otherwise scans the attribute for historical IN queries.
+  (def pin? (and by-value? (not (view :current?)) (> (length vs) 1)))
+  (var stmt (string (if (and vs (= 1 (length vs))) "SELECT e" "SELECT e,a,v")
+                    " FROM facts" (if pin? " INDEXED BY ave" "")
+                    " WHERE a IN (" (params attrs) ")"))
   (when ids
     (each id ids (array/push args (codec/encode id)))
     (set stmt (string stmt " AND e IN (" (params ids) ")")))
-  (unless (nil? v)
-    (array/push args (codec/encode v))
-    (set stmt (string stmt " AND v=?"))
-    # Physical index membership follows the latest schema, even for old snapshots.
-    (unless ids
-      (def spec (first (rows {:conn (view :conn) :current? true} [:db/schema] [(first attrs)] nil)))
-      (unless (and spec (false? ((codec/decode (spec :v)) :index)))
-        (set stmt (string stmt " AND indexed=1")))))
+  (when vs
+    (each v vs (array/push args (codec/encode v)))
+    (set stmt (string stmt " AND v IN (" (params vs) ")" (if by-value? " AND indexed=1" ""))))
   (if (view :current?)
     (set stmt (string stmt " AND slot=0"))
     (do
@@ -92,30 +91,51 @@ PRAGMA application_id=0x4a444202;`)
       (set stmt (string stmt " AND slot<=? AND (revoked>? OR (slot=0 AND added<=?))"))))
   (sql/eval (view :conn) stmt args))
 
+(defn- value-index? [view attr]
+  # Index membership follows the current schema even for historical queries.
+  (def spec (first (rows {:conn (view :conn) :current? true} [:db/schema] [attr] nil)))
+  (not (and spec (false? ((codec/decode (spec :v)) :index)))))
+
 (defn facts [view attr e v]
   (assert (keyword? attr) "expected a keyword attribute")
-  (seq [row :in (rows view [attr] (unless (nil? e) [e]) v)]
-    [(if (nil? e) (codec/decode (row :e)) e) (codec/decode (row :v))]))
+  (def by-value? (and (nil? e) (not (nil? v)) (value-index? view attr)))
+  (seq [row :in (rows view [attr] (unless (nil? e) [e]) (unless (nil? v) [v]) by-value?)]
+    [(if (nil? e) (codec/decode (row :e)) e) (if (nil? v) (codec/decode (row :v)) v)]))
 
 # Reserve three snapshot parameters and an optional value under SQLite's limit of 999.
 (def- batch-limit 995)
 (defn- batch [view ids attrs triples? &opt value]
   (def out @[])
+  (def vs (unless (nil? value) [value]))
   (loop [fields :in (partition (div batch-limit 2) attrs)
          chunk :in (if ids (partition (- batch-limit (length fields)) ids) [nil])
-         row :in (rows view fields chunk value)]
+         row :in (rows view fields chunk vs)]
     (def e (codec/decode (row :e)))
-    (def v (codec/decode (row :v)))
+    (def v (if vs value (codec/decode (row :v))))
     (array/push out (if triples? [e (keyword (row :a)) v] [e v])))
   out)
 
-(defn candidates [view attr ids value]
+(defn- dense? [view attr n]
   # For multi-batch joins, a smaller attribute is cheaper to read once.
-  (if (and (>= (length ids) batch-limit)
-           (empty? (sql/eval (view :conn) "SELECT 1 FROM facts WHERE a=? LIMIT 1 OFFSET ?"
-                             [(string attr) (length ids)])))
+  (and (>= n batch-limit)
+       (empty? (sql/eval (view :conn) "SELECT 1 FROM facts WHERE a=? LIMIT 1 OFFSET ?"
+                         [(string attr) n]))))
+
+(defn candidates [view attr ids value]
+  (if (dense? view attr (length ids))
     (facts view attr nil value)
     (batch view ids [attr] false value)))
+
+(defn reverse-facts [view attr vs]
+  (def by-value? (value-index? view attr))
+  # shortcut: cap unindexed scans at three passes, revisit for multi-KiB values.
+  (if (or (and (not by-value?) (> (length vs) (* 3 batch-limit)))
+          (dense? view attr (length vs)))
+    (facts view attr nil nil)
+    (seq [chunk :in (partition batch-limit vs)
+          row :in (rows view [attr] nil chunk by-value?)]
+      [(codec/decode (row :e))
+       (if (= 1 (length chunk)) (first chunk) (codec/decode (row :v)))])))
 
 (defn scan [source ids attrs]
   (assert (and (indexed? attrs) (all keyword? attrs)) "expected keyword attributes")
@@ -129,9 +149,31 @@ PRAGMA application_id=0x4a444202;`)
               "invalid entity id")))
   (read-view source |(batch $ (when ids (distinct ids)) (distinct attrs) true)))
 
+(defn lookup-many [view e attrs]
+  (def old @{})
+  (loop [fields :in (partition batch-limit attrs)
+         row :in (rows view fields [e] nil)]
+    (def a (keyword (row :a)))
+    (unless (old a) (put old a @{}))
+    (put (old a) (codec/decode (row :v)) true))
+  old)
+
+# A single-valued attribute can have at most one visible version. Check the live
+# slot first, then search backwards through additions up to the snapshot.
+(def- historical-one
+  `SELECT v FROM facts WHERE a=?1 AND e=?2 AND slot=0 AND added<=?3
+   UNION ALL SELECT v FROM (
+     SELECT v FROM facts WHERE a=?1 AND e=?2 AND slot>0 AND slot<=?3 AND revoked>?3
+     ORDER BY slot DESC LIMIT 1)
+   LIMIT 1`)
+
 (defn lookup [view e a]
   (assert (if (= a :db/schema) (keyword? e) (codec/uuid? e)) "invalid entity id")
-  (map |($ 1) (facts view a e nil)))
+  (assert (keyword? a) "expected a keyword attribute")
+  (if (or (view :current?) (and (not= a :db/schema) (get (first (lookup view a :db/schema)) :many)))
+    (map |($ 1) (facts view a e nil))
+    (seq [row :in (sql/eval (view :conn) historical-one [(string a) (codec/encode e) (view :tx)])]
+      (codec/decode (row :v)))))
 
 (defn read-values [source e a]
   (read-view source |(lookup $ e a)))
