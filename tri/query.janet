@@ -1,0 +1,143 @@
+(import ./store)
+
+(defn- variable? [x]
+  (and (symbol? x) (string/has-prefix? "?" (string x))))
+
+(defn- resolve [row x]
+  (if (variable? x) (row x) x))
+
+(defn- bind [row term value]
+  (cond (nil? value) nil
+        (and (variable? term) (not (has-key? row term))) (put (merge row) term value)
+        (= (resolve row term) value) row))
+
+(defn- join [rows terms tuples]
+  (def key (find-index |(and (variable? $) (has-key? (first rows) $)) terms))
+  (def index (when key (group-by |($ key) tuples)))
+  (def out @[])
+  (each row rows
+    (each candidate (if index (get index (row (terms key)) []) tuples)
+      (var matched row)
+      (for i 0 (length terms)
+        (when matched (set matched (bind matched (terms i) (candidate i)))))
+      (when matched (array/push out matched))))
+  out)
+
+(defn- fact-join [view rows [e a v]]
+  (def first-row (first rows))
+  (def bound? (or (has-key? first-row e) (has-key? first-row v)))
+  (def candidates
+    (if (and bound? (<= (length rows) 32))
+      (mapcat (fn [[id x]] (store/facts view a id x))
+              (distinct (map |[(resolve $ e) (resolve $ v)] rows)))
+      (store/facts view a (unless (variable? e) e) (unless (variable? v) v))))
+  (join rows [e v] candidates))
+
+(defn- call [rows known functions clause]
+  (def [expr result] clause)
+  (def name (first expr))
+  (def f (get functions name))
+  (assertf (and (symbol? name) (or (function? f) (cfunction? f))) "unknown function %v" name)
+  (assert (or (= 1 (length clause)) (and (= 2 (length clause)) (variable? result)))
+          "invalid function clause")
+  (def args (tuple/slice expr 1))
+  (each arg args (when (variable? arg) (assertf (has-key? known arg) "unbound argument %v" arg)))
+  (when result (put known result true))
+  (keep (fn [row]
+          (def value (apply f (map |(resolve row $) args)))
+          (if result (bind row result value) (when value row)))
+        rows))
+
+(defn- solve [view clauses inputs functions relations &opt step fresh]
+  (def known (merge inputs))
+  (var rows @[inputs])
+  (each [i clause] (pairs clauses)
+    (assert (and (tuple? clause) (not (empty? clause))) "invalid clause")
+    (def name (first clause))
+    (def rel (get relations name))
+    (cond
+      rel
+      (let [terms (tuple/slice clause 1)]
+        (assertf (= (length terms) (rel :arity)) "wrong arity for rule %v" name)
+        (each x terms (when (variable? x) (put known x true)))
+        (unless (empty? rows)
+          (def matches (if (= step i) (get fresh name []) (keys (rel :seen))))
+          (set rows (join rows terms matches))))
+      (tuple? name)
+      (set rows (call rows known functions clause))
+      (do
+        (def [e a v] clause)
+        (assert (and (= 3 (length clause)) (keyword? a) (not (nil? v))
+                     (or (variable? e) (keyword? e) (string? e)))
+                "invalid fact or unknown rule")
+        (each x [e v] (when (variable? x) (put known x true)))
+        (unless (empty? rows) (set rows (fact-join view rows clause))))))
+  [known rows])
+
+(defn- check-fields [known names]
+  (each x names (assertf (and (variable? x) (has-key? known x)) "unbound result %v" x)))
+
+(defn- derive [view rules]
+  (assert (indexed? rules) "expected a collection of rules")
+  (def relations @{})
+  (each rule rules
+    (assert (and (tuple? rule) (> (length rule) 1) (tuple? (first rule))) "invalid rule")
+    (def [name & vars] (first rule))
+    (assert (and (symbol? name) (not (variable? name)) (not (empty? vars)) (all variable? vars))
+            "expected a rule name and variables")
+    (unless (relations name) (put relations name {:arity (length vars) :seen @{}}))
+    (assert (= (length vars) ((relations name) :arity)) "inconsistent rule arity"))
+  (var fresh nil)
+  (while (or (nil? fresh) (not (empty? fresh)))
+    (def pending @{})
+    (each [head & body] rules
+      (def [name & fields] head)
+      (def seen ((relations name) :seen))
+      (def calls (seq [[i part] :pairs body :when (relations (first part))] i))
+      # Visit every body once to check it even if recursion has no seed facts.
+      (each step (if fresh calls [nil])
+        (def [known rows] (solve view body {} {} relations step fresh))
+        (check-fields known fields)
+        (each row rows
+          (def candidate (tuple ;(map row fields)))
+          (unless (seen candidate)
+            (unless (pending name) (put pending name @[]))
+            (array/push (pending name) candidate)
+            (put seen candidate true)))))
+    (set fresh pending))
+  relations)
+
+(defn- project [known rows fields]
+  (def nested? (tuple? (first fields)))
+  (def names (if nested? (first fields) fields))
+  (def scalar? (and (not nested?) (= '. (get names 1))))
+  (def collection? (and nested? (= '... (get names 1))))
+  (assert (and (not (empty? names)) (or (not nested?) (= 1 (length fields)))
+               (or (not (or scalar? collection?)) (= 2 (length names))))
+          "invalid :find")
+  (def columns (if (or scalar? collection?) [(first names)] names))
+  (check-fields known columns)
+  (def result (distinct (map (fn [row] (tuple ;(map row columns))) rows)))
+  (when (or scalar? (and nested? (not collection?)))
+    (assert (<= (length result) 1) "expected at most one distinct result"))
+  (cond collection? (map first result)
+        scalar? (first (first result))
+        nested? (first result)
+        result))
+
+(defn run [view query functions args]
+  (assert (and (tuple? query) (= :find (first query))) "expected :find")
+  (def where (assert (index-of :where query) "missing :where"))
+  (def in-pos (index-of :in query))
+  (assert (and (< where (dec (length query))) (or (not in-pos) (< in-pos where)))
+          "invalid query")
+  (def inputs (if in-pos (tuple/slice query (inc in-pos) where) []))
+  (assert (= (length inputs) (length args)) "wrong number of inputs")
+  (def bindings @{})
+  (var rules [])
+  (each [i name] (pairs inputs)
+    (assert (and (or (variable? name) (= '% name)) (= i (index-of name inputs))
+                 (not (nil? (args i)))) "invalid :in")
+    (if (= '% name) (set rules (args i)) (put bindings name (args i))))
+  (def [known rows] (solve view (tuple/slice query (inc where)) bindings functions (derive view rules)))
+  (project known rows (tuple/slice query 1 (or in-pos where))))
