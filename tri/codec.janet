@@ -40,13 +40,21 @@
 
 (defn encode [x]
   (assert (not (nil? x)) "nil is not a fact")
-  (if (uuid? x)
+  # SQLite TEXT holds canonical JDN. Tag both kinds of BLOB, including empty strings.
+  (cond
+    (uuid? x)
     (let [s (string/replace-all "-" "" x)
-          b (buffer/new 16)]
+          b (buffer "\x01")]
       (loop [i :range [0 32 2]]
         (buffer/push-byte b (scan-number (string/slice s i (+ i 2)) 16)))
       b)
+    (string? x) (buffer "\x00" x)
     (jdn x)))
 
 (defn decode [v]
-  (if (buffer? v) (uuid v) (parse v)))
+  (if (buffer? v)
+    (case (get v 0)
+      0 (string/slice v 1)
+      1 (uuid (string/slice v 1))
+      (error "invalid fact encoding"))
+    (parse v)))

@@ -7,6 +7,7 @@
 (def db "Capture the latest committed transaction on a connection." store/db)
 (def as-of "Select a snapshot by :tx or :at-ms, bounded by the source." store/as-of)
 (def value "Read one value, nil if absent, or fail on multiple values." store/value)
+(def scan "Read [entity attribute value] triples for ids (nil for all) and attributes." store/scan)
 (def values :shadow "Read all values for an entity and attribute." store/read-values)
 (def transact "Atomically apply operations or a function from a snapshot to operations."
   transaction/transact)

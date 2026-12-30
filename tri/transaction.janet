@@ -5,14 +5,16 @@
 (defn- new-id [] (codec/uuid (codec/uuid-bytes (math/floor (* 1000 (os/clock))))))
 
 (defn- definition [spec]
-  (assert (and (dictionary? spec) (all |(or (= $ :type) (= $ :many)) (keys spec)))
+  (assert (and (dictionary? spec) (all |(index-of $ [:type :many :index]) (keys spec)))
           "invalid schema definition")
   (def kind (get spec :type :any))
   (def many (get spec :many false))
+  (def indexed (get spec :index true))
+  (assert (boolean? indexed) "expected a boolean :index")
   (assert (and (boolean? many)
                (index-of kind [:any :ref :keyword :string :number :boolean :symbol :tuple :struct]))
           "invalid schema type or cardinality")
-  {:type kind :many many})
+  (if indexed {:type kind :many many} {:type kind :many many :index false}))
 
 (defn- attribute [a]
   (assert (and (keyword? a) (not= a :db/schema) (not= a :db/id)) "invalid attribute")
@@ -54,7 +56,13 @@
   (case op
     :db/purge (erase conn "e=? AND a=? AND v=?" [id attr (codec/encode v)])
     :db.purge/attribute (erase conn "e=? AND a=?" [id attr])
-    :db.purge/entity (erase conn "e=?" [id])))
+    # Seek to each distinct attribute in the primary key instead of scanning every fact.
+    :db.purge/entity
+    (erase conn `e=? AND a IN (
+      WITH RECURSIVE attrs(a) AS (
+        SELECT min(a) FROM facts UNION ALL
+        SELECT (SELECT min(a) FROM facts WHERE a>attrs.a) FROM attrs WHERE a IS NOT NULL)
+      SELECT a FROM attrs)` [id])))
 
 (defn- stage [view ops]
   (assert (indexed? ops) "expected transaction operations")
@@ -74,7 +82,7 @@
     (def key [e a])
     (unless (changes key)
       (def old @{})
-      (each x (store/lookup view e a) (put old x true))
+      (when (pos? (view :tx)) (each x (store/lookup view e a) (put old x true)))
       (put changes key [old (table/clone old)]))
     ((changes key) 1))
   (defn change [op id a value]
@@ -144,13 +152,54 @@
     (when add?
       (if (= a :db/schema)
         # A schema change must also cover untouched entities in the final state.
-        (let [seen @{}]
+        (when (pos? (view :tx))
+          (def seen @{})
           (each [id x] (store/facts view e nil nil)
             (check e x)
             (unless (v :many)
               (assertf (not (seen id)) "multiple values for %v" e)
               (put seen id true))))
         (check a v)))))
+
+(defn- write-batch [conn stmt rows]
+  (when (empty? rows) (break))
+  # total_changes() includes trigger side effects, so verify those writes directly.
+  (if (or (= 1 (length rows))
+          (first (sql/eval conn
+            `SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='facts' COLLATE NOCASE
+             UNION ALL
+             SELECT 1 FROM sqlite_temp_schema WHERE type='trigger' AND tbl_name='facts' COLLATE NOCASE
+             LIMIT 1`)))
+    (let [checked (string stmt " RETURNING 1")]
+      (each params rows
+        (assert (= 1 (length (sql/eval conn checked params))) "unexpected fact count")))
+    (do
+      (defn count-changes [] ((first (sql/eval conn "SELECT total_changes() AS n")) :n))
+      (def before (count-changes))
+      (sql/eval-many conn stmt rows)
+      (assert (= (length rows) (- (count-changes) before)) "unexpected fact count"))))
+
+(defn- write-facts [conn tx delta schemas]
+  (def encoded @{})
+  (defn encode [x]
+    (or (encoded x)
+        (let [value (codec/encode x)]
+          (when (codec/uuid? x) (put encoded x value))
+          value)))
+  (def adds @[])
+  (def revokes @[])
+  (each [add? e a v] delta
+    (def id (encode e))
+    (def value (encode v))
+    (if add?
+      (do
+        (when (and (= a :db/schema) (> tx 1))
+          (sql/eval conn "UPDATE facts SET indexed=?1 WHERE a=?2 AND indexed<>?1"
+                    [(get v :index true) (string e)]))
+        (array/push adds [tx id (string a) value (get (schemas a) :index true)]))
+      (array/push revokes [tx id (string a) value])))
+  (write-batch conn "UPDATE facts SET revoked=?,slot=added WHERE e=? AND a=? AND v=? AND slot=0" revokes)
+  (write-batch conn "INSERT INTO facts(added,e,a,v,indexed) VALUES (?,?,?,?,?)" adds))
 
 (defn- commit-changes [view ops]
   (def conn (view :conn))
@@ -162,13 +211,7 @@
       (def uuid (codec/uuid-bytes at))
       (def tx (inc (view :tx)))
       (sql/eval conn "INSERT INTO tx(id,uuid,at_ms) VALUES (?,?,?)" [tx uuid at])
-      (each [add? e a v] delta
-        (def result (sql/eval conn
-          (if add?
-            "INSERT INTO facts(added,e,a,v) VALUES (?,?,?,?) RETURNING 1"
-            "UPDATE facts SET revoked=? WHERE e=? AND a=? AND v=? AND revoked IS NULL RETURNING 1")
-          [tx (codec/encode e) (string a) (codec/encode v)]))
-        (assert (= 1 (length result)) "unexpected fact count"))
+      (write-facts conn tx delta schemas)
       (validate view delta schemas)
       {:tx tx :tx-id (codec/uuid uuid) :at-ms at :changed? true :tempids tempids})))
 

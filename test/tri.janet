@@ -83,7 +83,8 @@
     (def old (d/db c))
     (assert (and (codec/uuid? id) (codec/uuid? (t :tx-id)) (not= root id)))
     (assert (= root (d/value c id :parent)))
-    (assert (= 16 (((sql/eval c "SELECT length(v) AS n FROM facts WHERE a='parent'") 0) :n)))
+    (def ref (((sql/eval c "SELECT v FROM facts WHERE a='parent'") 0) :v))
+    (assert (and (= 17 (length ref)) (= 1 (ref 0)) (= root (codec/uuid (string/slice ref 1)))))
     (defn unchanged [ops] (assert (false? ((d/transact c ops) :changed?))))
     (unchanged [[:db/schema :rating {:type :string :many false}]
                 [:db/add id :rating "7"] [:db/add id :rating "5"]
@@ -190,10 +191,14 @@
 
 (defn- fact-keys []
   (with [c (d/open ":memory:")]
+    (def bad-attr (keyword "invalid attribute"))
+    (rejects |(d/transact c [{bad-attr "first"}]))
+    (assert (zero? ((d/db c) :tx)))
     (def data [false 0 "text" [1 2] {:x [false 0]}])
     (defn item [i] {:title (string i) :data (data (mod i (length data)))})
     (defn check [view n]
       (def message "expected an immutable Janet value")
+      (rejects |(d/run view [:find '?e :where ['?s :title '?t] ['?e bad-attr '?t]] {}))
       (defn bad-key [s x] (if (= s "31") @[] x))
       (rejects |(d/q view '[:find ?id :where [?id :title ?s]
                              [(string/split ":" ?s) ?xs] [?id :title ?xs]]) message)
@@ -316,6 +321,9 @@
     (def id (ids 'p))
     (d/transact c [{:db/id id :note "B"}])
     (d/transact c [{:db/id id :event-ms 50 :end 120}])
+    (sql/eval c "UPDATE tx SET at_ms=2000")
+    (assert (= 3 ((d/as-of c :at-ms 2000) :tx)))
+    (assert (= 2 ((d/as-of (d/as-of c :tx 2) :at-ms 2000) :tx)))
     (sql/eval c "UPDATE tx SET at_ms=id*1000")
     (defn read-pass [db]
       (d/q db '[:find [?time ?end ?note] :in ?p
@@ -334,20 +342,148 @@
   (rejects |(d/open path))
   (with [c (sql/open path)]
     (assert (= 7 ((first (sql/eval c "SELECT n FROM other")) :n)))
-    (assert (= 1 (length (sql/eval c "SELECT * FROM sqlite_schema"))))))
+    (assert (= 1 (length (sql/eval c "SELECT * FROM sqlite_schema"))))
+    (sql/eval c "PRAGMA application_id=0x4a444203"))
+  (rejects |(d/open path)))
+
+(defn- batches []
+  (with [c (d/open ":memory:")]
+    (def ops @[[:db/schema :tag {:many true :index false}]])
+    (for i 0 1200
+      (array/push ops {:db/id (symbol "p" i) :n i :tag [false i]}))
+    (def ids ((d/transact c ops) :tempids))
+    (def all-ids (seq [i :range [0 1200]] (ids (symbol "p" i))))
+    (def old (d/db c))
+    (def first-id (first all-ids))
+    (def missing (codec/uuid (codec/uuid-bytes 0)))
+    (d/transact c [[:db/retract first-id :tag false]])
+    (defn check [db n]
+      (def subset (array/slice all-ids 0 n))
+      (def absent (if (or (zero? n) (= db old)) 0 1))
+      (defn below [i] (< i n))
+      (def got (d/q db '[:find ?e ?x :where [?e :n ?i] [(below ?i)] [?e :tag ?x]]))
+      (assert (= (- (* n 2) absent) (length got)))
+      (assert (deep= (sorted got)
+                     (sorted (d/q db '[:find ?e ?x :where [?e :n ?i] [(below ?i)]
+                                        [?e :tag ?x] [?e :tag ?x]]))))
+      (assert (= n (length (d/q db '[:find ?e :where [?e :n ?i] [(below ?i)] [?e :tag ?i]]))))
+      (assert (= (- n absent)
+                 (length (d/q db '[:find ?e :in ?v :where [?e :n ?i] [(below ?i)] [?e :tag ?v]] false))))
+      (assert (= (- (* 3 n) absent) (length (d/scan db subset [:tag :n]))))
+      (array/concat subset subset)
+      (array/push subset missing)
+      (assert (deep= (sorted got)
+                     (sorted (seq [[e _ v] :in (d/scan db subset [:tag :tag])] [e v]))))
+      (unless (zero? n)
+        (defn bad [i] (if (= i (dec n)) @[] i))
+        (rejects |(d/q db '[:find ?e :where [?e :n ?i] [(below ?i)] [(bad ?i) ?x] [?e :tag ?x]])
+                 "expected an immutable Janet value")))
+    (each n [0 1 32 33 256 257 1001 1200] (check c n) (check old n))
+    (assert (= 1200 (length (d/scan c nil [:n]))))
+    (assert (empty? (d/scan c [] [:n])))
+    (assert (empty? (d/scan c nil [])))
+    (assert (= 1200 (length (d/scan c all-ids (array/push (seq [i :range [0 1000]] (keyword i)) :n)))))
+    (rejects |(d/scan c [first-id "bad"] [:n]))
+    (rejects |(d/scan c [] ["n"]))
+    (rejects |(d/scan c [:tag] [:n]))
+    (rejects |(d/scan c [first-id] [:db/schema]))
+    (assert (= 2 (length (d/scan c [:tag first-id] [:db/schema :n]))))
+    # Preserve both bindings per entity when the join reads each ID once.
+    (def rules '[[(pairs ?x ?n) [?e :tag ?x] [?e :n ?n]]])
+    (assert (= 2400 (length (d/q old '[:find ?x ?n :in % :where (pairs ?x ?n)] rules))))
+    (assert (= 2399 (length (d/q c '[:find ?x ?n :where [?e :tag ?x] [?e :n ?n]]))))
+    (defn alternate [i] (if (even? i) first-id missing))
+    (assert (= 600 (length (d/q c '[:find ?i :where [?e :n ?i] [(alternate ?i) ?k] [?k :tag 0]]))))
+    (d/transact c [[:db.history/purge first-id :tag]])
+    (rejects |(d/scan old [] [:n]))))
+
+(defn- indexing [path]
+  (def prefix (string/repeat "A" 512))
+  (def uuid "018f7a30-0000-7000-8000-000000000000")
+  (def xs ["" "Привет" "\"quoted\"" "a\0b" "\xff\xfe" "0123456789abcde" "0123456789abcdef"
+           "0123456789abcdefg" uuid "018f7a30-0000-4000-8000-000000000000" false 1.5 :kw 'sym
+           '[1 2] '(1 2) {:a "я" :b [false 0]} (string prefix "a") (string prefix "b")])
+  (defn find-id [db x] (d/q db '[:find ?e . :in ?x :where [?e :tag ?x]] x))
+  (defn check [db id]
+    (assert (deep= (sorted xs) (sorted (d/values db id :tag))))
+    (each x xs (assert (= id (find-id db x))))
+    (assert (= id (find-id db {:b [false -0.0] :a "я"}))))
+  (def id
+    (with [reader (d/open path)]
+      (with [writer (d/open path)]
+        (def initial (d/transact writer [[:db/schema :tag {:many true}] {:db/id 'p :tag xs}]))
+        (def e ((initial :tempids) 'p))
+        (def before (d/db reader))
+        (defn index-setting [b] [:db/schema :tag {:many true :index b}])
+        (check reader e)
+        (assert (false? ((d/transact writer [(index-setting true)]) :changed?)))
+        (rejects |(d/transact writer [(index-setting 0)]))
+        (d/transact writer [(index-setting false) [:db/add e :tag :new] [:db/retract e :tag uuid]])
+        (def off (d/db reader))
+        (defn count-indexed []
+          ((first (sql/eval reader "SELECT count(*) AS n FROM facts WHERE a='tag' AND indexed=1")) :n))
+        (assert (zero? (count-indexed)))
+        (assert (= e (find-id reader :new)))
+        (assert (nil? (find-id reader uuid)))
+        (check before e)
+        (rejects |(d/transact writer [[:db/schema :tag {:type :number :index true}]]))
+        (assert (zero? (count-indexed)))
+        (assert (= off (d/db reader)))
+        (rejects |(d/transact writer [[:db/schema :tag {:index false}]]))
+        (rejects |(sql/eval writer
+                    "INSERT INTO facts(e,a,v,added,indexed) SELECT e,a,v,2,0 FROM facts
+                     WHERE a='tag' AND added=1 AND slot=0 LIMIT 1"))
+        (rejects |(sql/eval writer "UPDATE facts SET slot=1 WHERE slot=0"))
+        (d/transact reader [(index-setting true) [:db/set e :tag xs]])
+        (assert (= (+ 2 (length xs)) (count-indexed)))
+        (assert (= e (find-id off :new)))
+        (check writer e)
+        (d/transact writer [(index-setting false)])
+        e)))
+  (with [c (d/open path)]
+    (check c id)
+    (assert (false? ((d/value c :tag :db/schema) :index)))
+    (d/transact c [[:db/purge id :tag (last xs)]])
+    (assert (nil? (find-id (d/as-of c :tx 1) (last xs))))
+    (assert (= id (find-id c (string prefix "a"))))))
+
+(defn- rollback-batch []
+  (with [c (d/open ":memory:")]
+    (def ops (seq [i :range [0 100]] {:n i}))
+    (sql/eval c `CREATE TEMP TRIGGER interrupt BEFORE INSERT ON facts
+                  WHEN (SELECT count(*) FROM facts)=99
+                  BEGIN SELECT raise(ABORT,'interrupted'); END;`)
+    (rejects |(d/transact c ops) "interrupted")
+    (assert (zero? ((d/db c) :tx)))
+    (assert (empty? (d/scan c nil [:n])))
+    (sql/eval c "DROP TRIGGER interrupt")
+    (d/transact c ops)
+    (def snapshot (d/db c))
+    (def mixed (seq [[id a v] :in (d/scan c nil [:n])] [:db/add id a (inc v)]))
+    (array/push mixed [:db/schema :n {:type :string :index false}])
+    (rejects |(d/transact c mixed))
+    (assert (= snapshot (d/db c)))
+    (assert (deep= (sorted (d/q c '[:find [?i ...] :where [?e :n ?i]])) (range 100)))
+    (sql/eval c `CREATE TEMP TABLE audit(n);
+                 CREATE TEMP TRIGGER skip BEFORE INSERT ON facts
+                 BEGIN INSERT INTO audit VALUES(1); SELECT raise(IGNORE); END;`)
+    (rejects |(d/transact c (array/slice mixed 0 3)) "unexpected fact count")
+    (assert (= snapshot (d/db c)))
+    (assert (empty? (sql/eval c "SELECT * FROM audit")))))
 
 (defn main [&]
   (def dir (string (os/getenv "TMPDIR" "/tmp") "/tri-" (codec/uuid (os/cryptorand 16))))
   (assert (os/mkdir dir))
   (def file (string dir "/test.sqlite"))
-  (defer (do (each suffix ["" "-wal" "-shm"]
-               (def path (string file suffix))
-               (when (os/stat path) (os/rm path)))
-             (os/rmdir dir))
+  (defer (do (each name (os/dir dir) (os/rm (string dir "/" name))) (os/rmdir dir))
     (foreign-db file)
+    (os/rm file)
+    (indexing file)
     (os/rm file)
     (persistence file)
     (concurrent file))
+  (batches)
+  (rollback-batch)
   (transactions)
   (queries)
   (fact-keys)

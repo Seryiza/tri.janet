@@ -25,10 +25,25 @@
   out)
 
 (defn- fact-join [view rows [e a v] rule-scans]
+  # Attribute names must be valid schema keys even when the plan skips schema lookup.
+  (codec/encode a)
   (def first-row (first rows))
   (def bound? (or (has-key? first-row e) (has-key? first-row v)))
+  (when (and bound? (> (length rows) 1))
+    # Check keys in lookup order before batching, including values filtered by join.
+    (def checked @{})
+    (loop [row :in rows key :in [(resolve row e) (resolve row v)]
+           :unless (or (nil? key) (string? key) (checked key))]
+      (codec/encode key)
+      (put checked key true)))
+  (def value (resolve first-row v))
+  (def shared? (and (not (nil? value)) (or (not (variable? v)) (all |(= ($ v) value) rows))))
   (def candidates
     (cond
+      (and bound? (= 1 (length rows)))
+      (store/facts view a (resolve first-row e) value)
+      (and (has-key? first-row e) (or (nil? value) shared? (> (length rows) 32)))
+      (store/candidates view a (distinct (map |($ e) rows)) (when shared? value))
       (and bound? (<= (length rows) 32))
       (mapcat (fn [[id x]] (store/facts view a id x))
               (distinct (map |[(resolve $ e) (resolve $ v)] rows)))
@@ -37,16 +52,11 @@
       (do
         (unless (rule-scans a) (put rule-scans a (store/facts view a nil nil)))
         (rule-scans a))
-      (do
-        # Check keys in lookup order. Strings (including UUIDs) are always valid.
-        (when bound?
-          (def checked @{})
-          (loop [row :in rows key :in [(row e) (row v)]
-                 :unless (or (nil? key) (string? key) (checked key))]
-            (codec/encode key)
-            (put checked key true)))
-        (store/facts view a (unless (variable? e) e) (unless (variable? v) v)))))
-  (join rows [e v] candidates))
+      (store/facts view a (unless (variable? e) e) (unless (variable? v) v))))
+  (if (and (has-key? first-row e) (has-key? first-row v))
+    (let [matches (frequencies candidates)]
+      (filter |(matches [($ e) ($ v)]) rows))
+    (join rows [e v] candidates)))
 
 (defn- call [rows known functions clause]
   (def [expr result] clause)

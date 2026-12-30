@@ -11,12 +11,13 @@ CREATE TABLE facts (
   e ANY NOT NULL, a TEXT NOT NULL, v ANY NOT NULL,
   added INTEGER NOT NULL REFERENCES tx(id),
   revoked INTEGER REFERENCES tx(id) CHECK (revoked > added),
-  PRIMARY KEY(e,a,added,v)
+  -- All live versions of the same fact compete for slot zero.
+  slot INTEGER NOT NULL DEFAULT 0 CHECK(slot=CASE WHEN revoked IS NULL THEN 0 ELSE added END),
+  indexed INTEGER NOT NULL DEFAULT 1 CHECK(indexed IN (0,1)),
+  PRIMARY KEY(a,e,slot,v)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX ave ON facts(a,v,e,added);
-CREATE UNIQUE INDEX current_eav ON facts(e,a,v) WHERE revoked IS NULL;
-CREATE INDEX current_ave ON facts(a,v,e) WHERE revoked IS NULL;
-PRAGMA application_id=0x4a444201;`)
+CREATE INDEX ave ON facts(a,v,slot,e) WHERE indexed=1;
+PRAGMA application_id=0x4a444202;`)
 
 (defn open [path]
   (def conn (sql/open path))
@@ -24,7 +25,7 @@ PRAGMA application_id=0x4a444201;`)
     (do
       (sql/eval conn "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")
       (def id ((first (sql/eval conn "PRAGMA application_id")) :application_id))
-      (unless (= id 0x4a444201)
+      (unless (= id 0x4a444202)
         (assert (and (zero? id) (empty? (sql/eval conn "SELECT 1 FROM sqlite_schema LIMIT 1")))
                 "unexpected database format")
         (sql/eval conn ddl))
@@ -68,23 +69,65 @@ PRAGMA application_id=0x4a444201;`)
       (error "snapshot invalidated by history purge, call as-of again"))
     (f (merge view {:current? current?}))))
 
+(defn- params [xs] (string (string/repeat "?," (dec (length xs))) "?"))
+
+(defn- rows [view attrs ids v]
+  (def args (map string attrs))
+  (var stmt (string "SELECT e,a,v FROM facts WHERE a IN (" (params attrs) ")"))
+  (when ids
+    (each id ids (array/push args (codec/encode id)))
+    (set stmt (string stmt " AND e IN (" (params ids) ")")))
+  (unless (nil? v)
+    (array/push args (codec/encode v))
+    (set stmt (string stmt " AND v=?"))
+    # Physical index membership follows the latest schema, even for old snapshots.
+    (unless ids
+      (def spec (first (rows {:conn (view :conn) :current? true} [:db/schema] [(first attrs)] nil)))
+      (unless (and spec (false? ((codec/decode (spec :v)) :index)))
+        (set stmt (string stmt " AND indexed=1")))))
+  (if (view :current?)
+    (set stmt (string stmt " AND slot=0"))
+    (do
+      (array/push args (view :tx) (view :tx) (view :tx))
+      (set stmt (string stmt " AND slot<=? AND (revoked>? OR (slot=0 AND added<=?))"))))
+  (sql/eval (view :conn) stmt args))
+
 (defn facts [view attr e v]
   (assert (keyword? attr) "expected a keyword attribute")
-  (def args @[(string attr)])
-  (var stmt "SELECT e,v FROM facts WHERE a=?")
-  (when (not= nil e)
-    (array/push args (codec/encode e))
-    (set stmt (string stmt " AND e=?")))
-  (when (not= nil v)
-    (array/push args (codec/encode v))
-    (set stmt (string stmt " AND v=?")))
-  (if (view :current?)
-    (set stmt (string stmt " AND revoked IS NULL"))
-    (do
-      (array/push args (view :tx) (view :tx))
-      (set stmt (string stmt " AND added<=? AND (revoked IS NULL OR revoked>?)"))))
-  (seq [row :in (sql/eval (view :conn) stmt args)]
+  (seq [row :in (rows view [attr] (unless (nil? e) [e]) v)]
     [(if (nil? e) (codec/decode (row :e)) e) (codec/decode (row :v))]))
+
+# Reserve three snapshot parameters and an optional value under SQLite's limit of 999.
+(def- batch-limit 995)
+(defn- batch [view ids attrs triples? &opt value]
+  (def out @[])
+  (loop [fields :in (partition (div batch-limit 2) attrs)
+         chunk :in (if ids (partition (- batch-limit (length fields)) ids) [nil])
+         row :in (rows view fields chunk value)]
+    (def e (codec/decode (row :e)))
+    (def v (codec/decode (row :v)))
+    (array/push out (if triples? [e (keyword (row :a)) v] [e v])))
+  out)
+
+(defn candidates [view attr ids value]
+  # For multi-batch joins, a smaller attribute is cheaper to read once.
+  (if (and (>= (length ids) batch-limit)
+           (empty? (sql/eval (view :conn) "SELECT 1 FROM facts WHERE a=? LIMIT 1 OFFSET ?"
+                             [(string attr) (length ids)])))
+    (facts view attr nil value)
+    (batch view ids [attr] false value)))
+
+(defn scan [source ids attrs]
+  (assert (and (indexed? attrs) (all keyword? attrs)) "expected keyword attributes")
+  (when (not (nil? ids))
+    (assert (indexed? ids) "expected entity ids")
+    (def schema? (index-of :db/schema attrs))
+    (def data? (some |(not= :db/schema $) attrs))
+    (each id ids
+      (assert (if (keyword? id) (or schema? (empty? attrs))
+                (and (codec/uuid? id) (or data? (empty? attrs))))
+              "invalid entity id")))
+  (read-view source |(batch $ (when ids (distinct ids)) (distinct attrs) true)))
 
 (defn lookup [view e a]
   (assert (if (= a :db/schema) (keyword? e) (codec/uuid? e)) "invalid entity id")
