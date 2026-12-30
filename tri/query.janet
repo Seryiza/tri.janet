@@ -1,3 +1,4 @@
+(import ./codec)
 (import ./store)
 
 (defn- variable? [x]
@@ -23,14 +24,28 @@
       (when matched (array/push out matched))))
   out)
 
-(defn- fact-join [view rows [e a v]]
+(defn- fact-join [view rows [e a v] rule-scans]
   (def first-row (first rows))
   (def bound? (or (has-key? first-row e) (has-key? first-row v)))
   (def candidates
-    (if (and bound? (<= (length rows) 32))
+    (cond
+      (and bound? (<= (length rows) 32))
       (mapcat (fn [[id x]] (store/facts view a id x))
               (distinct (map |[(resolve $ e) (resolve $ v)] rows)))
-      (store/facts view a (unless (variable? e) e) (unless (variable? v) v))))
+      # Rule variables only come from stored facts. Reuse full scans across iterations.
+      (and rule-scans (variable? e) (variable? v))
+      (do
+        (unless (rule-scans a) (put rule-scans a (store/facts view a nil nil)))
+        (rule-scans a))
+      (do
+        # Check keys in lookup order. Strings (including UUIDs) are always valid.
+        (when bound?
+          (def checked @{})
+          (loop [row :in rows key :in [(row e) (row v)]
+                 :unless (or (nil? key) (string? key) (checked key))]
+            (codec/encode key)
+            (put checked key true)))
+        (store/facts view a (unless (variable? e) e) (unless (variable? v) v)))))
   (join rows [e v] candidates))
 
 (defn- call [rows known functions clause]
@@ -48,7 +63,7 @@
           (if result (bind row result value) (when value row)))
         rows))
 
-(defn- solve [view clauses inputs functions relations &opt step fresh]
+(defn- solve [view clauses inputs functions relations &opt rule-scans step fresh]
   (def known (merge inputs))
   (var rows @[inputs])
   (each [i clause] (pairs clauses)
@@ -71,7 +86,7 @@
                      (or (variable? e) (keyword? e) (string? e)))
                 "invalid fact or unknown rule")
         (each x [e v] (when (variable? x) (put known x true)))
-        (unless (empty? rows) (set rows (fact-join view rows clause))))))
+        (unless (empty? rows) (set rows (fact-join view rows clause rule-scans))))))
   [known rows])
 
 (defn- check-fields [known names]
@@ -85,8 +100,12 @@
     (def [name & vars] (first rule))
     (assert (and (symbol? name) (not (variable? name)) (not (empty? vars)) (all variable? vars))
             "expected a rule name and variables")
+    (for i 1 (length rule)
+      (def op (first (rule i)))
+      (assertf (not (tuple? op)) "function %v is not allowed in rules" (first op)))
     (unless (relations name) (put relations name {:arity (length vars) :seen @{}}))
     (assert (= (length vars) ((relations name) :arity)) "inconsistent rule arity"))
+  (def scans @{})
   (var fresh nil)
   (while (or (nil? fresh) (not (empty? fresh)))
     (def pending @{})
@@ -96,7 +115,7 @@
       (def calls (seq [[i part] :pairs body :when (relations (first part))] i))
       # Visit every body once to check it even if recursion has no seed facts.
       (each step (if fresh calls [nil])
-        (def [known rows] (solve view body {} {} relations step fresh))
+        (def [known rows] (solve view body {} {} relations scans step fresh))
         (check-fields known fields)
         (each row rows
           (def candidate (tuple ;(map row fields)))

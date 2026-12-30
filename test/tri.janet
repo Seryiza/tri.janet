@@ -2,8 +2,10 @@
 (import ../tri/codec)
 (import sqlite3 :as sql)
 
-(defn- rejects [f]
-  (assert (not (first (protect (f)))) "expected failure"))
+(defn- rejects [f &opt message]
+  (def [ok result] (protect (f)))
+  (assert (not ok) "expected failure")
+  (when message (assertf (= message result) "unexpected error: %v" result)))
 
 (defn- position [db]
   (d/q db '[:find ?p . :where [?v :video/position ?p]]))
@@ -164,8 +166,18 @@
     (assert (empty? (d/q c '[:find ?x :where [?id :name ?s] [(string/find "Z" ?s) ?x]])))
     (def saved '[:find ?n . :in ?id :where [?id :name ?s] [(size ?s) ?n]])
     (assert (= 5 (d/run c saved {'size length} a)))
-    (rejects |(d/run c saved {} a))
+    (rejects |(d/run c saved {} a) "unknown function size")
     (rejects |(d/run c saved {'size length}))
+    (def lower string/ascii-lower)
+    (def fns {'lower lower})
+    (def invalid '[[(norm ?e ?y) [?e :name ?s] [(lower ?s) ?y]]])
+    (def message "function lower is not allowed in rules")
+    (rejects |(d/run c '[:find ?y :in % :where (norm ?e ?y)] fns invalid) message)
+    (rejects |(d/q c '[:find ?y :in % :where (norm ?e ?y)] invalid) message)
+    (def names '[[(named ?e ?s) [?e :name ?s]]])
+    (def normalize '[:find ?y . :in % :where (named ?e ?s) [(lower ?s) ?y]])
+    (assert (= "alice" (d/run c normalize fns names)))
+    (assert (= "alice" (d/q c '[:find ?y . :in % :where (named ?e ?s) [(lower ?s) ?y]] names)))
     (rejects |(d/q c '[:find ?x :where [?id :name ?s] [(length ?typo) ?x]]))
     (rejects |(d/q c '[:find ?typo :where [?id :name "absent"]]))
     (rejects |(d/q c '[:find ?x :where [?x :name ?s] [(error "fail")]]))
@@ -175,6 +187,40 @@
     (d/transact c (seq [i :range [0 40]] {:n i :person/domain "EXAMPLE.org"}))
     (assert (= 82 (length (companies c "ex"))))
     (assert (= 2 (length (companies before "ex"))))))
+
+(defn- fact-keys []
+  (with [c (d/open ":memory:")]
+    (def data [false 0 "text" [1 2] {:x [false 0]}])
+    (defn item [i] {:title (string i) :data (data (mod i (length data)))})
+    (defn check [view n]
+      (def message "expected an immutable Janet value")
+      (defn bad-key [s x] (if (= s "31") @[] x))
+      (rejects |(d/q view '[:find ?id :where [?id :title ?s]
+                             [(string/split ":" ?s) ?xs] [?id :title ?xs]]) message)
+      (rejects |(d/q view '[:find ?id :in ?k :where [?id :title ?s] [?k :title ?s]] @[]) message)
+      (rejects |(d/q view '[:find ?id :in ?k :where [?id :title ?s] [?id :data ?k]] [@[]]) message)
+      (rejects |(d/q view '[:find ?id :where [?id :title ?s]
+                             [(bad-key ?s ?id) ?k] [?k :title ?s]]) message)
+      (rejects |(d/q view '[:find ?id :where [?id :title ?s]
+                             [(bad-key ?s ?s) ?k] [?id :title ?k]]) message)
+      (var calls 0)
+      (defn bad-second [id] (if (= 2 (++ calls)) @[] id))
+      (rejects |(d/q view '[:find ?id :in ?v :where [?id :title ?s]
+                             [(bad-second ?id) ?k] [?k :title ?v]] (symbol "nil"))
+               "invalid symbol")
+      (assert (= n (length (d/q view '[:find ?id :where [?id :title ?s]
+                                       [(string/split ":" ?s) ?xs] [(first ?xs) ?t]
+                                       [?id :title ?t]]))))
+      (each x data
+        (def expected (seq [i :range [0 n] :when (= x ((item i) :data))] (string i)))
+        (def found (d/q view '[:find [?s ...] :in ?x :where [?id :title ?s] [?id :data ?x]] x))
+        (assert (deep= (sorted expected) (sorted found)))))
+    (d/transact c (seq [i :range [0 32]] (item i)))
+    (each n [32 33]
+      (def snapshot (d/db c))
+      (check c n)
+      (d/transact c [(item n)])
+      (check snapshot n))))
 
 (defn- rules-test []
   (with [c (d/open ":memory:")]
@@ -191,14 +237,27 @@
     (defn under [db]
       (sorted (d/q db '[:find [?name ...] :in % ?root
                         :where (under ?x ?root) [?x :name ?name]] rules (ids 'a))))
+    (defn below [db root]
+      (def fixed ~[[(below ?x) [?x :parent ,root]]
+                   [(below ?x) (below ?p) [?x :parent ?p]]])
+      (sorted (d/q db '[:find [?name ...] :in % :where (below ?x) [?x :name ?name]] fixed)))
     (def old (d/db c))
     (assert (deep= @["leaf" "mid"] (under old)))
+    (assert (empty? (below old (ids 'c))))
     (assert (= 2 (length (d/q c '[:find ?node :in % :where (tagged ?node :study)] rules))))
     (d/transact c [[:db/add (ids 'a) :parent (ids 'c)]])
     (assert (deep= @["leaf" "mid" "root"] (under c)))
+    (assert (deep= (under c) (below c (ids 'a))))
     (assert (deep= @["leaf" "mid"] (under old)))
     (d/transact c [[:db/retract (ids 'c) :parent (ids 'b)]])
-    (assert (deep= @["mid"] (under c)))))
+    (assert (deep= @["mid"] (under c)))
+    (d/transact c (seq [i :range [0 33]] {:parent (ids 'c) :name (string i)}))
+    (def split (d/db c))
+    (d/transact c [[:db/add (ids 'c) :parent (ids 'b)]])
+    (assert (= 36 (length (under c))))
+    (assert (deep= (under c) (below c (ids 'a))))
+    (assert (deep= @["mid"] (under split)))
+    (assert (deep= (under split) (below split (ids 'a))))))
 
 (defn- purges []
   (with [c (d/open ":memory:")]
@@ -232,13 +291,21 @@
     (d/transact c [[:db/add id :end 180] [:db.history/purge id :end]])
     (assert (= 180 (d/value c id :end)))
     (assert (nil? (d/value (at 4) id :end)))
+    (def first-180 (d/db c))
+    (d/transact c [[:db/add id :end 240]])
+    (def other (d/db c))
+    (d/transact c [[:db/add id :end 180]])
     (d/transact c [[:db/purge id :end 180]])
     (assert (nil? (d/value c id :end)))
+    (assert (nil? (d/value (at (first-180 :tx)) id :end)))
+    (assert (= 240 (d/value other id :end)))
     (d/transact c [[:db/add id :end 240]])
     (d/transact c [[:db.purge/attribute id :end]])
     (assert (nil? (d/value c id :end)))
+    (assert (nil? (d/value (at (other :tx)) id :end)))
     (assert (= "B" (d/value c id :note)))
     (d/transact c [[:db.purge/entity id]])
+    (assert (nil? (d/value (at 4) id :note)))
     (assert (empty? (d/q c '[:find ?n :where [?e :note ?n]])))))
 
 (defn- late-edit []
@@ -283,6 +350,7 @@
     (concurrent file))
   (transactions)
   (queries)
+  (fact-keys)
   (rules-test)
   (purges)
   (late-edit))
