@@ -1,5 +1,6 @@
 (import ../tri :as d)
 (import ../tri/codec)
+(import ../tri/store)
 (import sqlite3 :as sql)
 
 (defn- rejects [f &opt message]
@@ -26,6 +27,7 @@
         (d/transact conn
           (fn [db]
             (assert (= 60 (d/value db id :video/position)))
+            (assert (= {:video/position 60} (d/pull db [:video/position] id)))
             [[:db/add id :video/position 120]])))
       (assert (= 2 (next-tx :tx)))
       (assert (= 120 (position conn)))
@@ -41,6 +43,9 @@
     (assert (= (first-tx :tx-id) ((d/as-of conn :tx 1) :tx-id)))
     (assert (= 120 (position conn)))
     (assert (= 60 (position (d/as-of conn :tx (first-tx :tx)))))
+    (assert (= {:video/position 60} (d/pull (d/as-of conn :tx 1) [:video/position] id)))
+    (assert (nil? (d/pull (d/as-of conn :at-ms (dec (first-tx :at-ms))) [:db/id] id)))
+    (assert (= {:video/position 120} (d/pull conn [:video/position] id)))
     (assert (= "Janet" (d/value conn id :video/title)))
     (assert (= "ok" ((first (sql/eval conn "PRAGMA integrity_check")) :integrity_check)))))
 
@@ -69,7 +74,18 @@
           (rejects |(d/transact writer [[:db/add video :video/position 99]]))
           [[:db/add video :note "saved"]]))
       (assert (= "saved" (d/value writer video :note)))
-      (assert (= 180 (position reader))))))
+      (assert (= 180 (position reader)))
+      (d/transact writer [[:db/schema :owner {:type :ref}]
+                          {:db/id 'owner :name "before"} [:db/add video :owner 'owner]])
+      (def owner (d/value reader video :owner))
+      (defn change-child [_]
+        (d/transact writer [[:db/add owner :name "after"] [:db/schema :name {:many true}]])
+        true)
+      (def pattern '[{:owner [:name]}])
+      (assert (= {:owner {:name "before"}}
+                 (d/q reader '[:find (pull ?v ?pattern) . :in ?pattern
+                               :where [?v :video/title "Janet"] [(change-child ?v)]] pattern)))
+      (assert (= {:owner {:name ["after"]}} (d/pull reader pattern video))))))
 
 (defn- transactions []
   (with [c (d/open ":memory:")]
@@ -332,6 +348,8 @@
     (d/transact c [[:db.history.purge/before 2000]])
     (assert (false? ((d/as-of c :tx 1) :complete?)))
     (assert (= [100 60 "B"] (read-pass before)))
+    (assert (= {:end 60} (d/pull before [:end] id)))
+    (assert (= {:end 120} (d/pull (d/as-of c :at-ms 3000) [:end] id)))
     (assert (= [50 120 "B"] (read-pass c)))
     (d/transact c [[:db.purge/entity id]])
     (assert (= id (d/value c (ids 'link) :pass)))))
@@ -346,11 +364,168 @@
     (sql/eval c "PRAGMA application_id=0x4a444203"))
   (rejects |(d/open path)))
 
+(defn- pull-queries []
+  (with [c (d/open ":memory:")]
+    (def ids ((d/transact c
+                '[[:db/schema :part/next {:type :ref}]
+                  [:db/schema :tag {:many true}]
+                  {:db/id a :part/doc "D" :doc/text "first" :part/next b :tag [false 7] :flag false}
+                  {:db/id b :part/doc "D" :doc/text "last"}
+                  {:db/id z :part/doc "Z" :doc/text "last"}]) :tempids))
+    (def a (ids 'a))
+    (def b (ids 'b))
+    (def pattern [:db/id :part/next [:doc/text :as :txt] [:flag :default "none"] :tag])
+    (defn parts [db selector]
+      (d/q db '[:find [(pull ?p ?pattern) ...] :in ?doc ?pattern
+                :where [?p :part/doc ?doc]] "D" selector))
+    (defn general [db selector]
+      (d/q db '[:find [(pull ?p ?pattern) ...] :in ?doc ?pattern
+                :where [?p :part/doc ?doc] [(identity ?p)]] "D" selector))
+    (defn compare-paths [db]
+      (each p [pattern [:db/id] [:missing] [:part/next] [:part/doc] [:tag]
+               [[:missing :default false]] '[*] '[{:part/next [:doc/text]}]]
+        (assert (deep= (sorted (parts db p)) (sorted (general db p))))))
+    (compare-paths c)
+    (def items (tabseq [m :in (parts c pattern)] (m :db/id) m))
+    (assert (= 2 (length items)))
+    (assert (= {:db/id b} ((items a) :part/next)))
+    (assert (false? ((items a) :flag)))
+    (assert (= {:db/id b :txt "last" :flag "none"} (items b)))
+    (assert (deep= (sorted [false 7]) (sorted ((items a) :tag))))
+    (assert (= (items a) (d/q c '[:find (pull ?p ?pattern) . :in ?pattern
+                                   :where [?p :doc/text "first"]] pattern)))
+    (assert (= [a (items a)] (d/q c '[:find [?p (pull ?p ?pattern)] :in ?pattern
+                                      :where [?p :doc/text "first"]] pattern)))
+    (assert (= [b nil] (first (d/q c '[:find ?p (pull ?p [:missing])
+                                       :where [?p :part/doc "D"] [?p :doc/text "last"]]))))
+    (assert (deep= @[nil nil] (d/q c '[:find [(pull ?p [:missing]) ...] :where [?p :part/doc "D"]])))
+    (assert (= {:missing '(error "data")}
+               (d/q c '[:find (pull ?p [[:missing :default (error "data")]]) .
+                         :where [?p :doc/text "first"]])))
+    (assert (deep= @[{:doc/text "first"}]
+                   (d/q c '[:find [(pull ?p [:doc/text]) ...] :in ?p :where [?p :part/doc "D"]] a)))
+    (assert (= 1 (length (d/q c '[:find [?p ...] :where [?p :part/doc "D"] [?p :part/next ?n]]))))
+    (assert (= 1 (length (d/q c '[:find (pull ?p [:doc/text]) :where [?p :tag ?x]]))))
+    (assert (= 2 (length (d/q c '[:find (pull ?p [:doc/text]) :where [?p :doc/text "last"]]))))
+    (rejects |(d/q c '[:find (pull ?p [:doc/text]) . :where [?p :doc/text "last"]]))
+    (rejects |(d/q c '[:find [(pull ?p [:missing])] :where [?p :part/doc "D"]]))
+    (defn last-part? [s] (= s "last"))
+    (def row [a {:doc/text "first"} {:doc/text "last"} 4])
+    (assert (= row (d/q c '[:find [?a (pull ?a [:doc/text]) (pull ?b [:doc/text]) ?n]
+                             :where [?a :part/next ?b] [?b :doc/text ?text]
+                                    [(last-part? ?text)] [(length ?text) ?n]])))
+    (def saved '[:find (pull ?p [:flag]) . :in % :where (tagged ?p ?x) [(accept ?x)]])
+    (def rules '[[(tagged ?p ?x) [?p :tag ?x]]])
+    (assert (= {:flag false} (d/run c saved {'accept number?} rules)))
+    (rejects |(d/run c saved {} rules) "unknown function accept")
+    (assert (= {:flag false} (first (d/q c '[:find [(pull ?p [:flag]) ...] :where [?p :flag false]]))))
+    (assert (empty? (d/q c '[:find [(pull ?p [:doc/text]) ...] :where [?p :part/doc "absent"]])))
+    (def old (d/db c))
+    (d/transact c [[:db/schema :part/doc {:index false}] [:db/add b :part/doc "Z"]
+                   [:db/add a :doc/text "new"] [:db/add a :tag 8]])
+    (compare-paths c)
+    (compare-paths old)
+    (assert (deep= @[{:doc/text "new"}] (parts c [:doc/text])))
+    (assert (= (items a) (d/pull old pattern a)))
+    (assert (deep= (sorted (parts old pattern)) (sorted (parts (d/as-of c :tx 1) pattern))))
+    (d/transact c (seq [i :range [10 1010]] [:db/add a :tag i]))
+    (assert (= 1000 (length ((first (parts c [:tag])) :tag))))
+    (assert (= 1003 (length ((d/pull c [[:tag :limit nil]] a) :tag))))
+    (assert (= 5 (length ((d/pull c [[:tag :limit 5]] a) :tag))))))
+
+(defn- pull-refs []
+  (with [c (d/open ":memory:")]
+    (def ids ((d/transact c
+                '[[:db/schema :person/parent {:type :ref :index false}]
+                  [:db/schema :friend {:type :ref :many true}]
+                  {:db/id x :name "X" :friend [y z] :person/parent x}
+                  {:db/id y :name "" :person/parent x :friend [x]}
+                  {:db/id z :name "\x00\xff" :person/parent x}]) :tempids))
+    (def x (ids 'x))
+    (def y (ids 'y))
+    (def z (ids 'z))
+    (def missing (codec/uuid (codec/uuid-bytes 0)))
+    (d/transact c [{:db/id y :raw x}])
+    (def old (d/db c))
+    (assert (= {:db/id y :name "" :friend [{:db/id x}] :person/parent {:db/id x} :raw x}
+               (d/pull c '[*] y)))
+    (assert (= {:db/id y "title" "" :friend [{:db/id x}] :person/parent {:name "X"} :raw x}
+               (d/pull c '[[:name :as "title" :default "none"] * {:person/parent [:name]}] y)))
+    (assert (= {:name "\x00\xff" :other false}
+               (d/pull c [:name [:other :default false]] z)))
+    (def nested '[{:friend [:name] :person/parent [{:person/parent [:name]}]}])
+    (def item (d/pull c nested x))
+    (assert (deep= (sorted [{:name ""} {:name "\x00\xff"}]) (sorted (item :friend))))
+    (assert (= {:person/parent {:name "X"}} (item :person/parent)))
+    (def back '[{[:person/_parent :limit nil :as :children] [:db/id :name]}])
+    (assert (deep= (sorted [x y z]) (sorted (map |($ :db/id) ((d/pull c back x) :children)))))
+    (assert (= {:_friend [{:db/id x}]} (d/pull c [:_friend] y)))
+    (assert (nil? (d/pull c back z)))
+    (assert (nil? (d/pull c [:db/id [:name :default false]] missing)))
+    (assert (deep= @[{:name ""} {:name "X"} {:name ""}] (d/pull-many c [:name] [y missing x y])))
+    (assert (deep= @[{:friend [{:name "X"}]}] (d/pull-many c '[{:friend [:name]}] [z y])))
+    (d/transact c [[:db/schema :raw {:type :ref :many true}] [:db/add y :person/parent missing]
+                   [:db/add y :title "new"]])
+    (assert (= "" ((d/pull old '[* [:name :as :title]] y) :title)))
+    (rejects |(d/pull c '[* [:name :as :title]] y) "duplicate pull output key")
+    (assert (= {:raw [{:db/id x}]} (d/pull c [:raw] y)))
+    (assert (= {:raw x} (d/pull old [:raw] y)))
+    (assert (= {:person/parent {:db/id missing}} (d/pull c [:person/parent] y)))
+    (assert (nil? (d/pull c '[{:person/parent [:db/id :name]}] y)))
+    (assert (nil? (d/pull c '[{[:person/parent :default false] [:name]}] y)))
+    (assert (nil? (d/pull c back missing)))
+    (assert (= 2 (length ((d/pull c back x) :children))))
+    (assert (= 3 (length ((d/pull old back x) :children))))
+    (d/transact c [[:db.purge/entity x]])
+    (rejects |(d/pull old [:db/id] x))
+    (rejects |(d/pull-many old [:db/id] []))
+    (rejects |(d/q old '[:find [(pull ?p [:name]) ...] :where [?p :name "X"]]))
+    (assert (nil? (d/pull c '[*] x)))))
+
+(defn- pull-errors []
+  (with [c (d/open ":memory:")]
+    (d/transact c '[[:db/schema :tag {:many true}] [:db/schema :parent {:type :ref}]])
+    (defn fast [p]
+      (d/q c '[:find [(pull ?e ?p) ...] :in ?p :where [?e :name "none"]] p))
+    (defn general [p]
+      (d/q c '[:find [(pull ?e ?p) ...] :in ?p :where [?e :name "none"] [(identity ?e)]] p))
+    (each p [nil math/nan :name ["name"] [:db/schema] [:name :name] '[* *] '[* [:name :as :db/id]]
+             [:name [:other :as :name]] [[:name :as :n :as :m]] [[:name :as false]]
+             [[:tag :limit nil :limit 2]] [[:tag :limit 0]] [[:tag :limit 0.1]] [[:tag :limit -1]]
+             [[:name :limit 1]] [[:tag :limit math/inf]] [[:tag :limit false]] [[:tag :limit]]
+             [[:name :default nil]] [[:name :default @[]]] [[:name :xform :str]]
+             [{:name [:db/id]}] [:_name] [{:parent 2}] '[{:parent ...}] '[{:parent [:x :x]}]
+             '[{}] '[(limit :tag 1)] [(keyword "bad key")] [[:name :as (keyword "bad alias")]]]
+      (rejects |(d/pull-many c p []))
+      (rejects |(fast p))
+      (assert (deep= (protect (fast p)) (protect (general p)))))
+    (each q '[[:find (pull ?missing [:x]) :where [?e :name "none"]]
+                [:find (pull ?e ?p) :where [?e :name ?p]]
+                [:find (pull ?e [:x] 0) :where [?e :name "none"]]
+                [:find (pull "bad" [:x]) :where [?e :name "none"]]
+                [:find (typo ?e [:x]) :where [?e :name "none"]]
+                [:find [[pull ?e [:x]] ...] :where [?e :name "none"]]]
+      (rejects |(d/run c q {})))
+    (rejects |(d/pull c [:name] "bad"))
+    (rejects |(d/pull-many c [:name] nil))
+    (rejects |(d/pull-many c [:name] [nil]))
+    (rejects |(d/pull-many c [:name] [:name]))
+    (rejects |(d/q c '[:find ?e]) "missing :where")
+    (rejects |(d/q c '[:find (pull ?name [:db/id]) :where [?e :db/schema ?name]]))
+    (each value [@[] [@{}] (symbol "nil")]
+      (defn read-by [q] (d/run c q {} value))
+      (def fast-query '[:find [(pull ?e [:name]) ...] :in ?v :where [?e :name ?v]])
+      (def row-query '[:find (pull ?e [:name]) :in ?v :where [?e :name ?v]])
+      (rejects |(read-by fast-query))
+      (assert (deep= (protect (read-by fast-query)) (protect (read-by row-query)))))
+    (rejects |(d/q c '[:find (pull ?e [:name]) . :in ?e :where [?e :name ?v]] "bad"))))
+
 (defn- batches []
   (with [c (d/open ":memory:")]
-    (def ops @[[:db/schema :tag {:many true :index false}]])
+    (def ops @[[:db/schema :tag {:many true :index false}]
+               [:db/schema :owner {:type :ref :index false}]])
     (for i 0 1200
-      (array/push ops {:db/id (symbol "p" i) :n i :tag [false i]}))
+      (array/push ops {:db/id (symbol "p" i) :n i :tag [false i] :owner 'p0}))
     (def ids ((d/transact c ops) :tempids))
     (def all-ids (seq [i :range [0 1200]] (ids (symbol "p" i))))
     (def old (d/db c))
@@ -369,25 +544,41 @@
       (assert (= n (length (d/q db '[:find ?e :where [?e :n ?i] [(below ?i)] [?e :tag ?i]]))))
       (assert (= (- n absent)
                  (length (d/q db '[:find ?e :in ?v :where [?e :n ?i] [(below ?i)] [?e :tag ?v]] false))))
-      (assert (= (- (* 3 n) absent) (length (d/scan db subset [:tag :n]))))
+      (assert (= (- (* 3 n) absent) (length (store/scan db subset [:tag :n]))))
+      (def objects (d/pull-many db [:db/id :n :tag] subset))
+      (assert (= n (length objects)))
+      (assert (deep= subset (map |($ :db/id) objects)))
+      (assert (deep= (range n) (map |($ :n) objects)))
+      (assert (deep= (sorted got)
+                     (sorted (seq [obj :in objects v :in (obj :tag)] [(obj :db/id) v]))))
       (array/concat subset subset)
       (array/push subset missing)
+      (assert (deep= (array/concat @[] objects objects) (d/pull-many db [:db/id :n :tag] subset)))
+      (assert (= (* 2 n) (length (d/pull-many db [:db/id] subset))))
       (assert (deep= (sorted got)
-                     (sorted (seq [[e _ v] :in (d/scan db subset [:tag :tag])] [e v]))))
+                     (sorted (seq [[e _ v] :in (store/scan db subset [:tag :tag])] [e v]))))
       (unless (zero? n)
         (defn bad [i] (if (= i (dec n)) @[] i))
         (rejects |(d/q db '[:find ?e :where [?e :n ?i] [(below ?i)] [(bad ?i) ?x] [?e :tag ?x]])
                  "expected an immutable Janet value")))
     (each n [0 1 32 33 256 257 1001 1200] (check c n) (check old n))
-    (assert (= 1200 (length (d/scan c nil [:n]))))
-    (assert (empty? (d/scan c [] [:n])))
-    (assert (empty? (d/scan c nil [])))
-    (assert (= 1200 (length (d/scan c all-ids (array/push (seq [i :range [0 1000]] (keyword i)) :n)))))
-    (rejects |(d/scan c [first-id "bad"] [:n]))
-    (rejects |(d/scan c [] ["n"]))
-    (rejects |(d/scan c [:tag] [:n]))
-    (rejects |(d/scan c [first-id] [:db/schema]))
-    (assert (= 2 (length (d/scan c [:tag first-id] [:db/schema :n]))))
+    (each db [c old]
+      (def children (d/q db '[:find [(pull ?e [{:owner [:n]}]) ...]
+                               :in ?root :where [?e :owner ?root]] first-id))
+      (assert (= 1200 (length children)))
+      (assert (all |(= {:owner {:n 0}} $) children))
+      (assert (= 1000 (length ((d/pull db [:_owner] first-id) :_owner))))
+      (def all-children ((d/pull db '[{[:_owner :limit nil] [:n]}] first-id) :_owner))
+      (assert (deep= (range 1200) (sorted (map |($ :n) all-children)))))
+    (assert (= 1200 (length (store/scan c nil [:n]))))
+    (assert (empty? (store/scan c [] [:n])))
+    (assert (empty? (store/scan c nil [])))
+    (assert (= 1200 (length (store/scan c all-ids (array/push (seq [i :range [0 1000]] (keyword i)) :n)))))
+    (rejects |(store/scan c [first-id "bad"] [:n]))
+    (rejects |(store/scan c [] ["n"]))
+    (rejects |(store/scan c [:tag] [:n]))
+    (rejects |(store/scan c [first-id] [:db/schema]))
+    (assert (= 2 (length (store/scan c [:tag first-id] [:db/schema :n]))))
     # Preserve both bindings per entity when the join reads each ID once.
     (def rules '[[(pairs ?x ?n) [?e :tag ?x] [?e :n ?n]]])
     (assert (= 2400 (length (d/q old '[:find ?x ?n :in % :where (pairs ?x ?n)] rules))))
@@ -395,7 +586,7 @@
     (defn alternate [i] (if (even? i) first-id missing))
     (assert (= 600 (length (d/q c '[:find ?i :where [?e :n ?i] [(alternate ?i) ?k] [?k :tag 0]]))))
     (d/transact c [[:db.history/purge first-id :tag]])
-    (rejects |(d/scan old [] [:n]))))
+    (rejects |(store/scan old [] [:n]))))
 
 (defn- reverse-batches []
   (with [c (d/open ":memory:")]
@@ -455,6 +646,12 @@
     (def wide (tabseq [i :range [0 1100]] (keyword "k" i) i))
     (put wide :db/id id)
     (d/transact c [wide])
+    (def pattern (tuple ;(keys wide)))
+    (assert (= (table/to-struct wide) (d/pull c pattern id)))
+    (assert (= (d/pull c pattern id)
+               (first (d/q c '[:find [(pull ?e ?pattern) ...] :in ?pattern
+                               :where [?e :n 2]] pattern))))
+    (assert (= 1099 ((d/pull c '[*] id) :k1099)))
     (assert (false? ((d/transact c [wide]) :changed?)))))
 
 (defn- indexing [path]
@@ -517,11 +714,11 @@
                   BEGIN SELECT raise(ABORT,'interrupted'); END;`)
     (rejects |(d/transact c ops) "interrupted")
     (assert (zero? ((d/db c) :tx)))
-    (assert (empty? (d/scan c nil [:n])))
+    (assert (empty? (d/q c '[:find ?e :where [?e :n ?v]])))
     (sql/eval c "DROP TRIGGER interrupt")
     (d/transact c ops)
     (def snapshot (d/db c))
-    (def mixed (seq [[id a v] :in (d/scan c nil [:n])] [:db/add id a (inc v)]))
+    (def mixed (seq [[id v] :in (d/q c '[:find ?e ?v :where [?e :n ?v]])] [:db/add id :n (inc v)]))
     (array/push mixed [:db/schema :n {:type :string :index false}])
     (rejects |(d/transact c mixed))
     (assert (= snapshot (d/db c)))
@@ -544,6 +741,9 @@
     (os/rm file)
     (persistence file)
     (concurrent file))
+  (pull-queries)
+  (pull-refs)
+  (pull-errors)
   (batches)
   (reverse-batches)
   (map-edits)

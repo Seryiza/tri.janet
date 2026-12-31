@@ -71,6 +71,26 @@ PRAGMA application_id=0x4a444202;`)
 
 (defn- params [xs] (string (string/repeat "?," (dec (length xs))) "?"))
 
+# Seek to each distinct attribute in the primary key instead of scanning every fact.
+(def attribute-sql
+  `WITH RECURSIVE attrs(a) AS (
+     SELECT min(a) FROM facts UNION ALL
+     SELECT (SELECT min(a) FROM facts WHERE a>attrs.a) FROM attrs WHERE a IS NOT NULL)
+   SELECT a FROM attrs WHERE a IS NOT NULL`)
+
+(defn- visibility [view args]
+  (if (view :current?)
+    "slot=0"
+    (do
+      (array/push args (view :tx) (view :tx) (view :tx))
+      "slot<=? AND (revoked>? OR (slot=0 AND added<=?))")))
+
+(defn attributes [view]
+  (def args @[])
+  (def stmt (string attribute-sql " AND a<>'db/schema' AND EXISTS"
+                    " (SELECT 1 FROM facts WHERE facts.a=attrs.a AND " (visibility view args) ")"))
+  (seq [row :in (sql/eval (view :conn) stmt args)] (keyword (row :a))))
+
 (defn- rows [view attrs ids vs &opt by-value?]
   (def args (map string attrs))
   # SQLite otherwise scans the attribute for historical IN queries.
@@ -84,12 +104,7 @@ PRAGMA application_id=0x4a444202;`)
   (when vs
     (each v vs (array/push args (codec/encode v)))
     (set stmt (string stmt " AND v IN (" (params vs) ")" (if by-value? " AND indexed=1" ""))))
-  (if (view :current?)
-    (set stmt (string stmt " AND slot=0"))
-    (do
-      (array/push args (view :tx) (view :tx) (view :tx))
-      (set stmt (string stmt " AND slot<=? AND (revoked>? OR (slot=0 AND added<=?))"))))
-  (sql/eval (view :conn) stmt args))
+  (sql/eval (view :conn) (string stmt " AND " (visibility view args)) args))
 
 (defn- value-index? [view attr]
   # Index membership follows the current schema even for historical queries.
@@ -104,16 +119,47 @@ PRAGMA application_id=0x4a444202;`)
 
 # Reserve three snapshot parameters and an optional value under SQLite's limit of 999.
 (def- batch-limit 995)
-(defn- batch [view ids attrs triples? &opt value]
-  (def out @[])
+(defn visible-ids [view ids]
+  (seq [chunk :in (partition batch-limit ids)
+        :let [args (map codec/encode chunk)
+              stmt (string "SELECT column1 AS e FROM (VALUES " (string/repeat "(?)," (dec (length chunk)))
+                           "(?)) AS ids WHERE EXISTS (SELECT 1 FROM facts WHERE e=ids.column1"
+                           " AND a IN (" attribute-sql ") AND " (visibility view args) ")")]
+        row :in (sql/eval (view :conn) stmt args)]
+    (codec/decode (row :e))))
+
+(defn each-row [view ids attrs visit &opt value]
   (def vs (unless (nil? value) [value]))
   (loop [fields :in (partition (div batch-limit 2) attrs)
          chunk :in (if ids (partition (- batch-limit (length fields)) ids) [nil])
          row :in (rows view fields chunk vs)]
-    (def e (codec/decode (row :e)))
-    (def v (if vs value (codec/decode (row :v))))
-    (array/push out (if triples? [e (keyword (row :a)) v] [e v])))
+    (visit row)))
+
+# With a, v and slot fixed, the primary key gives one match per entity.
+(defn each-match [view [attr value] attrs visit]
+  (def lookup (string " WHERE m.a=? AND m.v=? AND m.slot=0"
+                      (if (value-index? view attr) " AND m.indexed=1" "")))
+  (def args [(string attr) (codec/encode value)])
+  (each fields (if (empty? attrs) [[]] (partition batch-limit attrs))
+    (def stmt (if (empty? fields)
+                "SELECT m.e FROM facts m"
+                (string "SELECT m.e,f.a,f.v FROM facts m LEFT JOIN facts f"
+                        " ON f.e=m.e AND f.slot=0 AND f.a IN (" (params fields) ")")))
+    (each row (sql/eval (view :conn) (string stmt lookup) (array/concat (map string fields) args))
+      (visit row))))
+
+(defn- batch [view ids attrs triples? &opt value]
+  (def out @[])
+  (each-row view ids attrs
+    (fn [row]
+      (def e (codec/decode (row :e)))
+      (def v (if (nil? value) (codec/decode (row :v)) value))
+      (array/push out (if triples? [e (keyword (row :a)) v] [e v])))
+    value)
   out)
+
+(defn schemas [view attrs]
+  (tabseq [[a _ spec] :in (batch view attrs [:db/schema] true)] a spec))
 
 (defn- dense? [view attr n]
   # For multi-batch joins, a smaller attribute is cheaper to read once.

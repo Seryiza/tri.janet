@@ -4,11 +4,13 @@
 
 # JANET_PATH="$PWD/jpm_tree/lib" janet -w strict bench/tri.janet
 # Copy bench/ next to the older tri/ to run the same workload there.
-(var- scan (get-in (require "../tri") ['scan :value]))
-(def- fields [:org/title :org/value :org/entry :doc/text :part/next :org/key :org/layout])
-(defn- ms [] (* 1000 (os/clock :monotonic)))
-(defn- fmt [x] (string/format "%.3f" x))
-(defn- median [n f]
+(var- slots? (with [c (d/open ":memory:")]
+               (some |(= "slot" ($ :name)) (sql/eval c "PRAGMA table_info(facts)"))))
+(var- pull-many (get-in (require "../tri") ['pull-many :value]))
+(def fields [:org/title :org/value :org/entry :doc/text :part/next :org/key :org/layout])
+(defn ms [] (* 1000 (os/clock :monotonic)))
+(defn fmt [x] (string/format "%.3f" x))
+(defn median [n f]
   (f)
   (def times (seq [_ :range [0 n]]
                (gccollect)
@@ -18,17 +20,17 @@
   ((sorted times) (math/floor (/ n 2))))
 (defn- us [f] (fmt (* 1000 (median 9 f))))
 (defn- size [path] (fmt (/ (os/stat path :size) 1048576)))
-(defn- part [i] (symbol "p" i))
-(defn- root [i] (symbol "r" i))
+(defn part [i] (symbol "p" i))
+(defn root [i] (symbol "r" i))
 (defn- path-of [i] (string "wiki/" i ".org"))
-(defn- schema [selective]
+(defn schema [selective]
   (def ops (seq [a :in [:doc/first :part/next :part/parent :part/doc]] [:db/schema a {:type :ref}]))
-  (when (and scan selective)
+  (when (and slots? selective)
     (each a [:doc/text :org/entry :org/layout] (array/push ops [:db/schema a {:index false}])))
   ops)
 
 # Ten sections per small file, or a single 1 MiB file in fixed-width sections.
-(defn- document [ops i n]
+(defn document [ops i n]
   (def small (= n 10))
   (def start (* i n 4))
   (def out @"")
@@ -71,36 +73,54 @@
       (array/push ops row)))
   (string out))
 
-(defn- members [db document-id]
+(defn members [db document-id]
   (d/q db '[:find [?e ...] :in ?document-id :where [?e :part/doc ?document-id]] document-id))
 
-(defn- render [db document-id grouped]
-  (def parts @{})
-  (defn add [id a v]
-    (unless (parts id) (put parts id @[nil nil nil nil]))
-    (put (parts id) (case a :part/next 0 :org/key 2 :org/layout 3 1) v))
-  (if grouped
-    (let [ids (when document-id (members db document-id))]
-      (if scan
-        (each [e a v] (scan db ids fields) (add e a v))
-        (loop [e :in ids a :in fields v :in (d/values db e a)] (add e a v))))
-    (each a fields
-      (def rows (if document-id
-                  (d/run db [:find '?e '?v :in '?d :where ['?e :part/doc '?d] ['?e a '?v]] {} document-id)
-                  (d/run db [:find '?e '?v :where ['?e a '?v]] {})))
-      (each [e v] rows (add e a v))))
+(defn parts [db document-id pattern]
+  (d/run db '[:find [(pull ?p ?pattern) ...] :in ?doc ?pattern
+              :where [?p :part/doc ?doc]] {} document-id pattern))
+
+(defn assemble [db document-id items]
+  (def by-id (tabseq [item :in items] (item :db/id) item))
   (def out @"")
-  (var id (if document-id (d/value db document-id :doc/first)
-              (d/q db '[:find ?h . :where [?d :doc/first ?h]])))
+  (var id (d/value db document-id :doc/first))
   (while id
-    (def [link val key layout] (assert (parts id) "missing link or cycle"))
-    (put parts id nil)
+    (def item (assert (by-id id) "missing link or cycle"))
+    (put by-id id nil)
+    (def layout (item :org/layout))
+    (cond (item :org/key)
+          (buffer/push-string out (layout 0) (item :org/key) (layout 1) (item :org/value) (layout 2))
+          layout (buffer/push-string out (layout 0) (item :org/title) (layout 1))
+          (buffer/push-string out (or (item :org/entry) (item :doc/text))))
+    (set id (get-in item [:part/next :db/id])))
+  (assert (empty? by-id))
+  (string out))
+
+(defn assemble-triples [db document-id triples]
+  (def by-id @{})
+  (each [e a v] triples
+    (unless (by-id e) (put by-id e @[nil nil nil nil]))
+    (put (by-id e) (case a :part/next 0 :org/key 2 :org/layout 3 1) v))
+  (def out @"")
+  (var id (d/value db document-id :doc/first))
+  (while id
+    (def [link val key layout] (assert (by-id id) "missing link or cycle"))
+    (put by-id id nil)
     (cond key (buffer/push-string out (layout 0) key (layout 1) val (layout 2))
           layout (buffer/push-string out (layout 0) val (layout 1))
           (buffer/push-string out val))
     (set id link))
-  (assert (empty? parts))
+  (assert (empty? by-id))
   (string out))
+
+(defn- render [db document-id grouped]
+  (if (and grouped pull-many)
+    (assemble db document-id (parts db document-id [:db/id ;fields]))
+    (assemble-triples db document-id
+      (seq [a :in fields
+            [e v] :in (d/run db [:find '?e '?v :in '?d :where ['?e :part/doc '?d] ['?e a '?v]]
+                            {} document-id)]
+        [e a v]))))
 
 (defn- personal [path n]
   (def ops (schema true))
@@ -137,12 +157,14 @@
       (assert (and (= 100 (length rows)) (= total (sum (map last rows))))))
     (print "file-ms=" (fmt (median 5 |(read-file false)))
            " group-ms=" (fmt (median 5 |(read-file true))) " month-ms=" (fmt (median 5 month)))
-    (when (and scan (= n 1000))
+    (when (and pull-many (= n 1000))
       (def ids (d/q c '[:find [?e ...] :where [?e :tx/minor ?v]]))
-      (each count-ids [33 257 1000 6000 12000 nil]
-        (def subset (when count-ids (array/slice ids 0 count-ids)))
-        (print "scan ids=" (or count-ids "all") " ms="
-               (fmt (median 5 |(assert (= (or count-ids 12000) (length (scan c subset [:tx/minor])))))))))
+      (each count-ids [33 257 1000 6000 12000]
+        (def subset (array/slice ids 0 count-ids))
+        (print "pull-many ids=" count-ids " ms="
+               (fmt (median 5 |(assert (= count-ids (length (pull-many c [:tx/minor] subset))))))))
+      (print "pull all ms=" (fmt (median 5 |(assert (= 12000 (length
+        (d/run c '[:find [(pull ?e [:tx/minor]) ...] :where [?e :tx/minor ?v]] {}))))))))
     (document ops n 10)
     (def start (ms))
     (d/transact c ops)
@@ -188,14 +210,14 @@
            " past-match-us=" (us |(assert (= p (d/q (d/as-of c :tx 51)
                                                 '[:find ?e . :where [?e :org/value "50"]])))))
     (def args ["org/value" (codec/encode p)])
-    (def point (if scan "SELECT e,a,v FROM facts WHERE a IN (?) AND e IN (?) AND "
+    (def point (if slots? "SELECT e,a,v FROM facts WHERE a IN (?) AND e IN (?) AND "
                         "SELECT e,v FROM facts WHERE a=? AND e=? AND "))
     (defn plan [stmt params]
       (print stmt " " (string/join
         (map |($ :detail) (sql/eval c (string "EXPLAIN QUERY PLAN " stmt) params)) " / ")))
-    (def current (string point (if scan "slot=0" "revoked IS NULL")))
+    (def current (string point (if slots? "slot=0" "revoked IS NULL")))
     (plan current args)
-    (unless scan
+    (unless slots?
       (def pinned (string/replace "facts" "facts INDEXED BY current_eav" current))
       (plan pinned args)
       (print "raw-us=" (us |(sql/eval c current args)) " pinned-us=" (us |(sql/eval c pinned args))))
@@ -203,12 +225,12 @@
     (each tx [51 9992]
       (print "tx=" tx)
       (plan (or historical
-                (string point (if scan "slot<=?3 AND (revoked>?3 OR (slot=0 AND added<=?3))"
+                (string point (if slots? "slot<=?3 AND (revoked>?3 OR (slot=0 AND added<=?3))"
                                   "added<=?3 AND (revoked IS NULL OR revoked>?3)")))
             [;args tx])))
   (print "history-growth-KiB=" (/ (- (os/stat path :size) initial) 1024)))
 
-(defn- edits [path id original]
+(defn- edits [path id document-id original]
   (def rating (string/replace ":RATING:    04" ":RATING:    05" original))
   (def title (string/replace "Лекция 0" "Изменено" rating))
   (def log-line "- Новая запись\r\n")
@@ -225,7 +247,7 @@
             :part/doc (d/value c (id 0) :part/doc)}] 5 1))
   (with [c (d/open path)]
     (each [i bytes] (pairs [original rating title final])
-      (assert (= bytes (render (d/as-of c :tx (inc i)) nil scan))))))
+      (assert (= bytes (render (d/as-of c :tx (inc i)) document-id true))))))
 
 (defn- large [path n selective]
   (def ops (schema selective))
@@ -234,8 +256,9 @@
   (gccollect)
   (def start (ms))
   (def ids (with [c (d/open path)] ((d/transact c ops) :tempids)))
-  (print "sections=" n " selective=" (and (not (nil? scan)) selective)
+  (print "sections=" n " selective=" (and slots? selective)
          " import-ms=" (fmt (- (ms) start)) " MiB=" (size path))
+  (def document-id (ids (root 0)))
   (defn id [i] (ids (part i)))
   (with [c (d/open path)]
     (defn lookup [i a]
@@ -246,11 +269,11 @@
     (print "facts=" ((first (sql/eval c "SELECT count(*) AS n FROM facts")) :n)
            " title-us=" (lookup 0 :org/title) " text-us=" (lookup 3 :doc/text)
            " reverse-us=" (us reverse-ref))
-    (defn read-all [grouped] (fmt (median 3 |(assert (= expected (render (d/db c) nil grouped))))))
-    (print "whole-ms=" (read-all false) " scan-ms=" (if scan (read-all true) "-")))
-  (when (and (= n 4096) selective) (edits path id expected))
+    (defn read-all [grouped] (fmt (median 3 |(assert (= expected (render (d/db c) document-id grouped))))))
+    (print "whole-ms=" (read-all false) " pull-ms=" (if pull-many (read-all true) "-")))
+  (when (and (= n 4096) selective) (edits path id document-id expected))
   (when (= n 512)
-    (when (and scan (not selective))
+    (when (and slots? (not selective))
       (def copy (string path "-current"))
       (with [c (d/open path)] (sql/eval c "VACUUM INTO ?" [copy]) (sql/eval c "VACUUM"))
       (with [c (d/open copy)]
@@ -265,7 +288,7 @@
     (d/transact c mixed)
     (print "100-replacements-ms=" (fmt (- (ms) t)))
     (assert (not ((d/transact c mixed) :changed?)))
-    (assert (= expected (render (d/as-of c :tx 1) nil scan)))
+    (assert (= expected (render (d/as-of c :tx 1) document-id true)))
     (def t2 (ms))
     (d/transact c [[:db.purge/entity (id 4)]])
     (print "purge-ms=" (fmt (- (ms) t2)))
@@ -280,10 +303,10 @@
   (assert (os/mkdir dir))
   (defer (do (each name (os/dir dir) (os/rm (string dir "/" name))) (os/rmdir dir))
     (each n [512 4096]
-      (when scan (large (string dir "/" n "-all") n false))
+      (when slots? (large (string dir "/" n "-all") n false))
       (large (string dir "/" n) n true)
       (file/flush stdout))
     (each n [100 1000]
       (personal (string dir "/" n) n)
       (file/flush stdout))
-    (when scan (reverse-joins))))
+    (when slots? (reverse-joins))))

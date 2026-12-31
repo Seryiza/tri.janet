@@ -56,13 +56,7 @@
   (case op
     :db/purge (erase conn "e=? AND a=? AND v=?" [id attr (codec/encode v)])
     :db.purge/attribute (erase conn "e=? AND a=?" [id attr])
-    # Seek to each distinct attribute in the primary key instead of scanning every fact.
-    :db.purge/entity
-    (erase conn `e=? AND a IN (
-      WITH RECURSIVE attrs(a) AS (
-        SELECT min(a) FROM facts UNION ALL
-        SELECT (SELECT min(a) FROM facts WHERE a>attrs.a) FROM attrs WHERE a IS NOT NULL)
-      SELECT a FROM attrs)` [id])))
+    :db.purge/entity (erase conn (string "e=? AND a IN (" store/attribute-sql ")") [id])))
 
 (defn- stage [view ops]
   (assert (indexed? ops) "expected transaction operations")
